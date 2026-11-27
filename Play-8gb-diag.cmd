@@ -17,6 +17,8 @@ for /f %%t in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd-HHmmss
 
 set "VICTORY_LOG=info"
 set "VICTORY_CPU_STATS=1"
+rem Performance panel shown from the start (F3 hides it); screenshots carry it.
+if not defined VICTORY_PANEL set "VICTORY_PANEL=1"
 set "VICTORY_MEM_OWNERS=%RUNS%\owners-%STAMP%.csv"
 
 start "victory counters" /min powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0diagnostics\system\counters.ps1" -UntilExit -Every 5 -Out "%RUNS%"

@@ -97,6 +97,7 @@ if not defined VICTORY_MOUSE_SPEED set "VICTORY_MOUSE_SPEED=1500"
 echo Controls: WASD move ^| mouse camera (locked; F8 frees it) ^| LMB/RMB triggers ^| MMB right-stick click
 echo           Enter=A  Backspace=B  X=X  Y=Y  Q/E bumpers  Z/C triggers  F=left-stick click  H=right-stick click
 echo           arrows D-pad  Esc=Menu  Tab=View  IJKL camera keys ^| lower VICTORY_MOUSE_SPEED = faster camera
+echo           F3 = performance panel (fps, frame ms, GPU, copies, RAM, VRAM); set VICTORY_PANEL=1 to start with it shown
 
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\vram-hogs.ps1"
 echo Starting hle-d3d12-7900xtx (Series S, %VICTORY_OUTPUT%, 8 GB AMD tuned)...
