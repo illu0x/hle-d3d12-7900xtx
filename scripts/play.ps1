@@ -1,3 +1,4 @@
+# hle-d3d12-7900xtx launcher: presets, switches and settings by libs.
 # Starts the title with the settings this fork is played with (README.md, "How to run it").
 #   scripts\play.ps1 -Exe <path of your own copy's executable>
 # -Safe         without the newer, faster ways (the first thing to try when something is wrong)
@@ -5,8 +6,8 @@
 # -Build        target\diag (the default, the build all measurements are of) or target\release
 # -Tuned        also the settings measured best here (RX 7900 XT, 8-core/16-thread CPU, 32 GB of RAM;
 #               docs/rx7900xt.md); -RX7900XT is the same switch under its old name
-# -SkipMovies   skips the opening movies (off by default): open (none opens), end (each jumps to
-#               its last frame), fast (decoded without waiting); VICTORY_SKIP_MOVIES
+# -SkipMovies   skips the opening movies (off by default): once (logos and intros), all (looping
+#               menu backgrounds too, which then stay dark); VICTORY_SKIP_BINK
 # -List         only print the settings this line would start with, and stop
 # -More         other settings: -More @{VICTORY_PANEL='1'}
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
@@ -16,7 +17,7 @@ param(
     [switch]$RayTracing,
     [Alias('RX7900XT')][switch]$Tuned,
     [switch]$List,
-    [ValidateSet('open', 'end', 'fast')][string]$SkipMovies = '',
+    [ValidateSet('once', 'all')][string]$SkipMovies = '',
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
     [hashtable]$More = @{}
 )
@@ -35,7 +36,7 @@ if ($Safe) {
     $settings.VICTORY_THIN = '1'; $settings.VICTORY_JOIN_PARTS = '8'; $settings.VICTORY_UPLOAD_AHEAD = '1'
 }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
-if ($SkipMovies) { $settings.VICTORY_SKIP_MOVIES = $SkipMovies }
+if ($SkipMovies) { $settings.VICTORY_SKIP_BINK = $(if ($SkipMovies -eq 'all') { 'all' } else { '1' }) }
 if ($Tuned) {
     # Shader-write compares on the card for buffers of 1 MiB and more; less committed
     # memory in windows of title memory (about 5 GB less); smaller texture steps at scene
@@ -134,6 +135,17 @@ if ($Tuned) {
     # picture defect, memory as in other drives. (Measured on main 44718da0,
     # before ports 6 and SOFT_VIEWS were on in this preset.)
     $settings.VICTORY_SKIP_WC_BACK = '1'
+    # On a processor with two or more last-level caches of one size (a Ryzen
+    # with two core complexes), our own threads (submitting, relay, landing,
+    # list translators, ...) prefer the cores without processor 0, where the
+    # title pins its threads (adapted from motioncsgo's patch in
+    # avatarmanz/VIctory-7900XTX issue 399). In-run A/B on a Ryzen 9 5900X
+    # (jail, standing, 18 pairs of 20 s phases): frames -3.3% (median against
+    # the OFF neighbours), p90 -5.0%, lower in 17 of 18; the submitting
+    # thread's work 55.1 -> 53.0 ms a frame. Nothing changes on one complex,
+    # X3D or two kinds of cores. (Measured on main 1c479b29, before
+    # SKIP_WC_BACK was on in this preset.)
+    $settings.VICTORY_CCD = 'far'
 }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 

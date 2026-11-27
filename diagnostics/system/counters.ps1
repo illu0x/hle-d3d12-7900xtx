@@ -1,3 +1,4 @@
+# Author: libs (hle-d3d12-7900xtx)
 # Collects system and process counters for victory.exe every $Every seconds into a CSV (and a thread CSV).
 # Usage: powershell -ExecutionPolicy Bypass -File counters.ps1 -Seconds 300 -Out <dir>
 # -UntilExit: no time limit; stops once victory.exe was seen and has exited.

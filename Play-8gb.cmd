@@ -87,7 +87,7 @@ if not defined VICTORY_SKIP_WC_BACK set "VICTORY_SKIP_WC_BACK=1"
 rem RAM: host lists idle 10 s go with their command allocators (default 0 kept
 rem 250-320 idle lists for the whole run; 1,490 alive). Set 0 to keep them.
 if not defined VICTORY_LIST_POOL_IDLE_S set "VICTORY_LIST_POOL_IDLE_S=10"
-set "VICTORY_SKIP_MOVIES=1"
+if not defined VICTORY_SKIP_BINK set "VICTORY_SKIP_BINK=once"
 
 if not defined VICTORY_LOG if not defined RUST_LOG set "VICTORY_LOG=warn"
 
