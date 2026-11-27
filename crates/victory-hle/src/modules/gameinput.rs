@@ -113,6 +113,11 @@ trait Source: Send {
     fn keys(&mut self) -> Vec<KeyState>;
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
+    /// What the mouse adds to the stand-in pad (`VICTORY_MOUSE`); nothing by
+    /// default.
+    fn mouse(&mut self) -> PadState {
+        PadState::default()
+    }
 }
 
 fn fallback(keys: &[KeyState]) -> PadState {
@@ -831,12 +836,12 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys) = {
+        let (pads, keys, mouse) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            (pads, source.keys())
+            (pads, source.keys(), source.mouse())
         };
-        let events = self.state().poll(&self.devices, self.one_pad, pads, keys);
+        let events = self.state().poll(&self.devices, self.one_pad, pads, keys, mouse);
         self.deliver(events);
     }
 
@@ -882,11 +887,12 @@ impl State {
         one_pad: bool,
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
+        mouse: PadState,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         if one_pad {
-            let pad = pads.into_iter().flatten().fold(fallback(&keys), merged);
+            let pad = pads.into_iter().flatten().fold(merged(fallback(&keys), mouse), merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
             return events;
@@ -895,7 +901,7 @@ impl State {
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys)));
+        let fallback = (!any_pad).then(|| Value::Pad(merged(fallback(&keys), mouse)));
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -1580,6 +1586,120 @@ mod host {
     #[derive(Default)]
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
+        mouse: Mouse,
+    }
+
+    /// Mouse play (`VICTORY_MOUSE=1`, off by default): while the title's
+    /// window has focus the cursor is held in it and put back at its middle
+    /// each poll; how far it moved turns the stand-in pad's right stick (the
+    /// camera), the left and right buttons pull the right and left triggers,
+    /// the middle one clicks the right stick. F8 lets the cursor go and
+    /// holds it again. `VICTORY_MOUSE_SPEED` (pixels a second for a full
+    /// stick, 1500) sets how fast the mouse turns it.
+    #[derive(Default)]
+    struct Mouse {
+        /// Locked now: the cursor clipped to the window and centred.
+        held: bool,
+        /// F8 let it go.
+        let_go: bool,
+        /// F8 was down at the last poll.
+        toggle_down: bool,
+        /// Smoothed speed in pixels a second (x right, y down).
+        speed: (f32, f32),
+        last: Option<Instant>,
+    }
+
+    fn mouse_on() -> bool {
+        static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("VICTORY_MOUSE").is_ok_and(|v| v.trim() == "1"));
+        *ON
+    }
+
+    fn full_speed() -> f32 {
+        static SPEED: LazyLock<f32> = LazyLock::new(|| {
+            std::env::var("VICTORY_MOUSE_SPEED")
+                .ok()
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .filter(|s| *s > 0.0)
+                .unwrap_or(1500.0)
+        });
+        *SPEED
+    }
+
+    /// The stick for a speed: full at [`full_speed`], a small dead zone.
+    pub(super) fn stick_for(pixels_per_second: f32, full: f32) -> f32 {
+        let v = pixels_per_second / full;
+        if v.abs() < 0.02 { 0.0 } else { v.clamp(-1.0, 1.0) }
+    }
+
+    /// Mixes a new speed into the smoothed one, over about 50 ms: the title
+    /// at a low frame rate reads one reading a frame, so a single 8 ms poll
+    /// must not decide where the camera goes.
+    pub(super) fn smooth(old: f32, new: f32, dt: f32) -> f32 {
+        let k = (dt / 0.05).clamp(0.0, 1.0);
+        old + (new - old) * k
+    }
+
+    impl Mouse {
+        fn read(&mut self) -> PadState {
+            use windows_sys::Win32::Foundation::{POINT, RECT};
+            use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, GetCursorPos, GetWindowRect, SetCursorPos};
+            let now = Instant::now();
+            let dt = self.last.map_or(0.008, |t| now.duration_since(t).as_secs_f32()).clamp(0.001, 0.1);
+            self.last = Some(now);
+            let focused = focused();
+            // SAFETY: plain query.
+            let f8 = focused && unsafe { GetAsyncKeyState(0x77) } < 0;
+            if f8 && !self.toggle_down {
+                self.let_go = !self.let_go;
+            }
+            self.toggle_down = f8;
+            let want = focused && !self.let_go;
+            let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            // SAFETY: the foreground window is ours (`focused`); room for the rect.
+            let have_rect = want && unsafe { GetWindowRect(GetForegroundWindow(), &mut rect) } != 0;
+            if !have_rect {
+                if self.held {
+                    // SAFETY: null lets the cursor go anywhere again.
+                    unsafe { ClipCursor(std::ptr::null()) };
+                    self.held = false;
+                }
+                self.speed = (0.0, 0.0);
+                return PadState::default();
+            }
+            // Inside the window by a margin, so the frame and title bar
+            // never take a click.
+            let inner = RECT {
+                left: rect.left + 32,
+                top: rect.top + 48,
+                right: (rect.right - 32).max(rect.left + 33),
+                bottom: (rect.bottom - 32).max(rect.top + 49),
+            };
+            let centre = POINT { x: (inner.left + inner.right) / 2, y: (inner.top + inner.bottom) / 2 };
+            let mut at = POINT { x: centre.x, y: centre.y };
+            // SAFETY: plain calls with our own structures.
+            unsafe {
+                ClipCursor(&inner);
+                if self.held {
+                    GetCursorPos(&mut at);
+                }
+                SetCursorPos(centre.x, centre.y);
+            }
+            self.held = true;
+            let (dx, dy) = ((at.x - centre.x) as f32, (at.y - centre.y) as f32);
+            self.speed = (smooth(self.speed.0, dx / dt, dt), smooth(self.speed.1, dy / dt, dt));
+            let full = full_speed();
+            // SAFETY: plain queries.
+            let button = |vk: i32| unsafe { GetAsyncKeyState(vk) } < 0;
+            PadState {
+                buttons: if button(0x04) { super::RIGHT_STICK } else { 0 },
+                left_trigger: if button(0x02) { 1.0 } else { 0.0 },
+                right_trigger: if button(0x01) { 1.0 } else { 0.0 },
+                right_x: stick_for(self.speed.0, full),
+                // The pad's up is positive, the screen's down.
+                right_y: -stick_for(self.speed.1, full),
+                ..Default::default()
+            }
+        }
     }
 
     impl Source for Host {
@@ -1649,6 +1769,10 @@ mod host {
                 .collect()
         }
 
+        fn mouse(&mut self) -> PadState {
+            if mouse_on() { self.mouse.read() } else { PadState::default() }
+        }
+
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
             let speeds = XINPUT_VIBRATION {
                 wLeftMotorSpeed: low,
@@ -1708,6 +1832,17 @@ mod host {
             GetWindowThreadProcessId(GetForegroundWindow(), &mut process);
             process == GetCurrentProcessId()
         }
+    }
+
+    #[test]
+    fn mouse_speed_turns_the_stick_smoothly() {
+        assert_eq!(stick_for(0.0, 1500.0), 0.0);
+        assert_eq!(stick_for(10.0, 1500.0), 0.0, "dead zone");
+        assert_eq!(stick_for(750.0, 1500.0), 0.5);
+        assert_eq!(stick_for(-9000.0, 1500.0), -1.0);
+        let once = smooth(0.0, 1000.0, 0.008);
+        assert!(once > 0.0 && once < 1000.0, "one poll moves part of the way");
+        assert_eq!(smooth(0.0, 1000.0, 0.1), 1000.0);
     }
 
     #[test]

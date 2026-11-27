@@ -79,3 +79,6 @@ Thumbs.db
 
 # Build folders of more than one build (target-xtx, target-cfox, ...)
 /target-*/
+
+# Play-8gb-diag.cmd output
+diagnostics/runs/

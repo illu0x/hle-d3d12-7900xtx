@@ -1,6 +1,7 @@
 # Collects system and process counters for victory.exe every $Every seconds into a CSV (and a thread CSV).
 # Usage: powershell -ExecutionPolicy Bypass -File counters.ps1 -Seconds 300 -Out <dir>
-param([int]$Seconds = 300, [int]$Every = 2, [string]$Out = "$PWD\counters")
+# -UntilExit: no time limit; stops once victory.exe was seen and has exited.
+param([int]$Seconds = 300, [int]$Every = 2, [string]$Out = "$PWD\counters", [switch]$UntilExit)
 New-Item -ItemType Directory -Force $Out | Out-Null
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $main = Join-Path $Out "counters-$stamp.csv"
@@ -11,9 +12,11 @@ $cores = [Environment]::ProcessorCount
 $prevThreads = @{}
 $prevProc = $null
 $end = (Get-Date).AddSeconds($Seconds)
-while ((Get-Date) -lt $end) {
+$seen = $false
+while ($UntilExit -or (Get-Date) -lt $end) {
     $p = Get-Process victory -ErrorAction SilentlyContinue | Sort-Object WorkingSet64 -Descending | Select-Object -First 1
-    if (-not $p) { Start-Sleep -Seconds $Every; continue }
+    if (-not $p) { if ($UntilExit -and $seen) { break }; Start-Sleep -Seconds $Every; continue }
+    $seen = $true
     $now = Get-Date
     $t = $now.ToString('HH:mm:ss')
     # Per-core and total CPU, and the process's page faults (WMI classes have English names on any locale).

@@ -195,6 +195,31 @@ impl Drop for Mapped {
 
 /// The bytes a library is made from: the host reads them for as long as
 /// the library lives, so they are kept beside it.
+/// Bytes past a library's end the driver may read while it opens it. AMD's
+/// (amdxc64.dll) read past the end of a mapped 372,734-byte library, 2 bytes
+/// short of a page, into the unmapped page after it: an access violation
+/// at the start (RX 6600, driver 32.0.21045).
+const OVER_READ: usize = 256;
+
+/// The bytes of mapped pages left after `len` bytes of a file.
+fn tail_room(len: usize) -> usize {
+    len.next_multiple_of(4096) - len
+}
+
+/// The file at `path` read into memory, the allocation [`OVER_READ`] bytes
+/// longer than the file (zeros the slice does not show), so a read past the
+/// end stays in memory of ours.
+fn read_padded(path: &std::path::Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+    let mut bytes = vec![0u8; len + OVER_READ];
+    file.read_exact(&mut bytes[..len]).ok()?;
+    // Keeps the allocation, zeros included.
+    bytes.truncate(len);
+    Some(bytes)
+}
+
 enum Blob {
     /// No file (an empty library).
     None,
@@ -217,10 +242,16 @@ impl Blob {
         if mapped()
             && let Some(file) = Mapped::open(&path)
         {
-            return Blob::Mapped(file);
+            if tail_room(file.len) >= OVER_READ {
+                return Blob::Mapped(file);
+            }
+            tracing::info!(
+                bytes = file.len,
+                "host pipeline library ends at the edge of a page: read into memory, not mapped"
+            );
         }
-        match std::fs::read(&path) {
-            Ok(bytes) if !bytes.is_empty() => Blob::Held(bytes),
+        match read_padded(&path) {
+            Some(bytes) if !bytes.is_empty() => Blob::Held(bytes),
             _ => Blob::None,
         }
     }
@@ -847,6 +878,24 @@ mod tests {
         // SAFETY: a plain query on a live library.
         assert!(unsafe { library.library.GetSerializedSize() } > 0);
         assert!(matches!(library._blob, Blob::None));
+    }
+
+    /// A library that ends close to a page's end is read into memory with
+    /// zeros after it, not mapped: the driver's read past its end stays in
+    /// memory of ours.
+    #[test]
+    fn a_library_at_a_page_edge_is_read_with_room_after_it() {
+        assert_eq!(tail_room(372_734), 2);
+        assert_eq!(tail_room(4096), 0);
+        assert_eq!(tail_room(200_000), 704);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LIBRARY_FILE);
+        let old: Vec<u8> = (0..372_734u32).map(|i| (i * 3) as u8).collect();
+        std::fs::write(&path, &old).unwrap();
+        let blob = Blob::of(dir.path());
+        let Blob::Held(bytes) = &blob else { panic!("read into memory") };
+        assert_eq!(&bytes[..], &old[..]);
+        assert!(bytes.capacity() >= old.len() + OVER_READ);
     }
 
     /// A mapped file reads as the file's bytes, a file written through a

@@ -1733,13 +1733,14 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
 #[cfg(windows)]
 pub(crate) fn targets_room_kept() -> u64 {
     use std::sync::atomic::Ordering::Relaxed;
-    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let most = *MOST.get_or_init(|| {
+    static ASKED: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
         std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(3072 << 20, |mb| mb.min(8192) << 20)
+            .map(|mb| mb.min(8192) << 20)
     });
+    let most = asked.unwrap_or_else(|| default_targets_room(first_budget()));
     // Every host texture's bytes less those of the copies the title fills.
     let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
     most.saturating_sub(targets)
@@ -1772,13 +1773,71 @@ pub(crate) fn room_lately() -> bool {
 /// and 94 gives the textures about that much back.
 #[cfg(windows)]
 fn room_percent() -> u64 {
-    static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *PERCENT.get_or_init(|| {
+    static PERCENT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let asked = *PERCENT.get_or_init(|| {
         std::env::var("VICTORY_TEXTURE_ROOM_PERCENT")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(90, |percent| percent.clamp(50, 97))
-    })
+            .map(|percent| percent.clamp(50, 97))
+    });
+    asked.unwrap_or_else(|| default_room_percent(first_budget()))
+}
+
+/// Budgets up to this are small cards (8-12 GB boards report 7-11.5 GiB):
+/// the defaults below, measured on a 24 GB card, are scaled down for them.
+#[cfg(any(windows, test))]
+pub(crate) const SMALL_CARD: u64 = 12 << 30;
+
+/// The card's budget at the first look that had one (`None` before the host
+/// device is made). The budget moves with what other programs use; the
+/// defaults that follow it are chosen once from the first figure.
+#[cfg(windows)]
+pub(crate) fn first_budget() -> Option<u64> {
+    use std::sync::atomic::Ordering::Relaxed;
+    static FIRST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seen = FIRST.load(Relaxed);
+    if seen != 0 {
+        return Some(seen);
+    }
+    let budget = crate::host::host()?.video_memory()?[0];
+    if budget == 0 {
+        return None;
+    }
+    if FIRST.compare_exchange(0, budget, Relaxed, Relaxed).is_ok() {
+        tracing::info!(
+            budget_mb = budget >> 20,
+            targets_room_mb = default_targets_room(Some(budget)) >> 20,
+            texture_room_percent = default_room_percent(Some(budget)),
+            "card memory defaults{}",
+            if budget <= SMALL_CARD { " for a small card" } else { "" }
+        );
+    }
+    Some(FIRST.load(Relaxed))
+}
+
+/// [`targets_room_kept`] without `VICTORY_CARD_ROOM_FOR_TARGETS_MB`: 3,072 MB,
+/// on a small card a fifth of its budget (1,460 MB of 7,300): the title's
+/// targets at the smaller console's sizes are well under the 2.3-3.1 GB
+/// measured at 4K, and 3 GB kept on an 8 GB card leaves textures too little.
+#[cfg(any(windows, test))]
+fn default_targets_room(budget: Option<u64>) -> u64 {
+    const MOST: u64 = 3072 << 20;
+    match budget {
+        Some(budget) if budget <= SMALL_CARD => MOST.min(budget / 5),
+        _ => MOST,
+    }
+}
+
+/// [`room_percent`] without `VICTORY_TEXTURE_ROOM_PERCENT`: 90, on a small
+/// card 85. Past its budget the system moves the card's memory into the PC's,
+/// and on a board with a narrow bus (PCIe x8) every frame then reads it from
+/// there; a 7 GB budget has 700 MB of slack at 90 where a 20 GB one has 2 GB.
+#[cfg(any(windows, test))]
+fn default_room_percent(budget: Option<u64>) -> u64 {
+    match budget {
+        Some(budget) if budget <= SMALL_CARD => 85,
+        _ => 90,
+    }
 }
 
 /// For the card accounting line ([`card_accounting`]): the title texture
@@ -5046,6 +5105,19 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(texture_floor_bytes(Some(12 * GIB)), 2 * GIB);
         assert_eq!(texture_floor_bytes(Some(24 * GIB)), 2 * GIB);
         assert_eq!(texture_floor_bytes(Some(32 * GIB)), 2 * GIB);
+    }
+
+    #[test]
+    fn small_cards_keep_less_for_targets_and_stop_textures_earlier() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        assert_eq!(default_targets_room(None), 3072 * MIB);
+        assert_eq!(default_targets_room(Some(7300 * MIB)), 1460 * MIB);
+        assert_eq!(default_targets_room(Some(12 * GIB)), 12 * GIB / 5);
+        assert_eq!(default_targets_room(Some(20 * GIB)), 3072 * MIB);
+        assert_eq!(default_room_percent(None), 90);
+        assert_eq!(default_room_percent(Some(7300 * MIB)), 85);
+        assert_eq!(default_room_percent(Some(20 * GIB)), 90);
     }
 
     /// A placed texture viewed from a later level has a host copy of that
