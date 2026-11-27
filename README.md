@@ -8,6 +8,99 @@ RDNA-to-DXIL shader recompiler. A fork of
 [VIctory](https://github.com/Marvisak/VIctory). Developed and measured on an
 **RX 7900 XTX with 32 GB of RAM**.
 
+> **Branch `low-end-8gb`: mid-range GPUs (RX 6600, 8 GB).** This branch brings the fork to
+> 8 GB cards without making the picture worse. What changed, what was measured and what comes
+> next: [Mid-range GPUs (RX 6600)](#mid-range-gpus-rx-6600-8-gb).
+
+## Mid-range GPUs (RX 6600, 8 GB)
+
+Everything above was measured on a 24 GB card. This branch is the work to make it run on a
+mid-range PC. The aim: steady frames and stable memory from 8 GB cards up, with the same picture.
+
+### The PC
+
+| | |
+|---|---|
+| GPU | AMD Radeon RX 6600, 8 GB (PCIe 4.0 x8) |
+| CPU | AMD Ryzen 5 5600 (6 cores, 12 threads) |
+| RAM | 32 GB DDR4-3600 |
+| OS | Windows 11 Pro |
+
+### Where it stands
+
+| Date | |
+|---|---|
+| 2026-11-27 | First runs: 2 fps or less, more than 300 ms of GPU time a frame, crashes when the device was lost. |
+| 2026-11-27 | `Play-8gb.cmd` (Series S profile, 1920x1080 output) with the changes below: **12-20 fps standing indoors** (48-80 ms a frame), no crashes. The open world still drops to about 2 fps. |
+
+As on the 7900 XTX, the frame is limited by the CPU thread that turns the title's command lists
+into Direct3D 12 work: the process used 7-8 of the 12 threads. The 7900 XTX gets 15.5 fps with
+the same limit, so the 8 GB work is about stability, stutter and the picture rather than large
+fps gains.
+
+### What was found (run logs, `Play-8gb-diag.cmd`)
+
+- **The card's budget is smaller than 8 GB, and other programs shrink it.** Windows gave the
+  game 7,378 MB at the start, and dropped it to 5,100-6,100 MB a minute in. Other programs held
+  1.7-3.2 GB of the card: dwm 1.2-1.4 GB, three Discord clients, Firefox, Steam. Over the
+  budget, the game's VRAM is moved into RAM and read over PCIe x8 every frame: 6.6-8 GB of
+  "shared" GPU memory in use, and about 3 GB of textures let go and made again.
+- **RAM: a high plateau, no leak found yet.** Private memory stays at about 19-20 GB in the
+  world. Write-combined memory climbs about 85 MB a minute while standing, which still needs a
+  longer run to explain. Free RAM falls to 2-4 GB, which turns on the host memory-pressure path.
+  1,490 host command lists stay alive, 250-320 of them idle for the whole run.
+- **A crash at start, in AMD's driver.** The saved pipeline library is mapped from disk. At
+  372,734 bytes, 2 bytes short of a page, `amdxc64.dll` read past its end into the next page
+  (an access violation).
+- **The picture:** ghosting (trails behind moving characters, a screen-door pattern) and large
+  triangles of light and shadow. The ghosting stays with `VICTORY_SKIP_WC_BACK=0`, and
+  turning that switch off doubles the bytes copied back from the card each frame (20 to
+  41-51 MB). About 300 draws a frame are dropped without a host pipeline. [Known
+  limits](#known-limits) says the ray-tracing builder's stages are dropped, but release builds
+  do not say which draws these are.
+
+### What changed
+
+| Change | Where |
+|---|---|
+| Card budgets of 12 GiB or less: room for render targets a fifth of the budget (not 3 GB), texture copies up to 85 % of it (not 90 %), by-address copies at most an eighth of it (not 4 GiB). The `VICTORY_` overrides still apply; bigger cards are unchanged. | `crates/victory-gpu/src/resource.rs`, `shadow.rs` |
+| A pipeline library that ends within 256 bytes of a page edge is read into memory with zeros after it, not mapped (the driver crash above). | `crates/victory-gpu/src/pipeline/library.rs` |
+| Mouse and keyboard: `VICTORY_MOUSE=1` turns the camera with the mouse and holds the cursor in the window (F8 lets it go). The mouse buttons pull the triggers. `VICTORY_MOUSE_SPEED` sets the turn speed. Off by default; on in `Play-8gb.cmd`. | `crates/victory-hle/src/modules/gameinput.rs` |
+| `Play-8gb.cmd`: settings for the RX 6600 and Ryzen 5 5600, idle host lists let go after 10 s (`VICTORY_LIST_POOL_IDLE_S=10`), a list of the programs holding the card's memory before the start, the controls printed. `VICTORY_EXE` picks another build. | launcher |
+| `Play-8gb-diag.cmd`: the same with an info log, `VICTORY_CPU_STATS`, `VICTORY_MEM_OWNERS` and a RAM/VRAM sampler that stops when the game exits, all in `diagnostics\runs\`. `Play-8gb-safe.cmd`: without the renderer ports. | launchers, `diagnostics/system/counters.ps1` |
+
+Controls in `Play-8gb.cmd`: WASD move, mouse camera (F8 frees the cursor), left and right
+mouse button right and left trigger, middle button right-stick click, Enter A, Backspace B,
+X and Y, Q and E bumpers, Z and C triggers, F and H stick clicks, arrows D-pad, Esc Menu, Tab
+View.
+
+### Running it on an 8 GB card
+
+```powershell
+cargo build --locked --release -p victory
+Play-8gb.cmd "<path of your copy's executable>"
+```
+
+Before playing, close what holds the card's memory (the launcher lists it), or turn off
+hardware acceleration in Discord, the browser and Steam. Run the game fullscreen. Use a page
+file of at least 32 GB ([docs/README-ryuki.md](docs/README-ryuki.md)). After a session in new
+areas, `target\release\victory.exe warm --used` builds the pipelines that session met, ahead
+of the next one.
+
+### Next
+
+1. **The picture first:** with the diagnostics build (`cargo build --locked --profile diag -p
+   victory --features diagnostics`, run through `VICTORY_EXE`), find what the dropped draws are
+   and whether they are behind the ghosting and the triangles. Then try a render scale of 1.0.
+2. **RAM:** a run of 15 minutes or more that includes travel. Does write-combined memory keep
+   climbing? Does letting idle lists go lower the plateau? Then find who owns the 2 GB of
+   15.81 MB private blocks and the 3-4 GB of window copies.
+3. **VRAM:** follow the budget as it changes during the run instead of only at the start, and
+   give memory back before Windows moves it out to RAM.
+4. **The open world (about 2 fps):** how much is pipelines made the first time they are met and
+   how much is memory, and whether `warm --used` helps.
+5. Check each change on a 7900 XTX too, so that bigger cards stay as they are.
+
 ## Results at a glance
 
 This fork (`main` at `1ef9e07`, `play.ps1 -Tuned`) against the RYUKI base it started from
